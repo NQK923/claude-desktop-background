@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -251,23 +252,82 @@ static class Tests
             Check("async load reports success", WaitFor(() => result.HasValue) && result == true);
             Check("async load shows the image", (string)Get("currentImage") == a && Get("bgImage") != null && tray.Icon != null);
 
-            // Two loads racing: the later choice wins even if the earlier one finishes last.
-            app.GetMethod("SetImageAsync", Any).Invoke(null, new object[] { b, null });
-            app.GetMethod("SetImageAsync", Any).Invoke(null, new object[] { a, (Action<bool>)(ok => result = ok) });
-            result = null;
-            WaitFor(() => result.HasValue);
-            var settle = Stopwatch.StartNew(); // give the earlier load time to land too
-            while (settle.ElapsedMilliseconds < 1500) { Application.DoEvents(); Thread.Sleep(10); }
-            Check("latest of two racing loads wins", (string)Get("currentImage") == a && ((Image)Get("bgImage")).Width > ((Image)Get("bgImage")).Height);
+            // Hold the old decode until the new image is visibly applied, then deliver the old result.
+            var posted = new QueuedContext();
+            using (var releaseOld = new ManualResetEventSlim())
+            {
+                Action<bool> oldDone = ok => Check("superseded load does not invoke its callback", false);
+                Func<string, Bitmap> decode = path =>
+                {
+                    if (path == a && !releaseOld.Wait(10000)) throw new TimeoutException("fixture did not release the old decode");
+                    return (Bitmap)Call("LoadImage", path);
+                };
+                var queue = app.GetMethod("QueueImageLoad", Any);
+                queue.Invoke(null, new object[] { a, oldDone, decode, posted });
+                result = null;
+                try
+                {
+                    queue.Invoke(null, new object[] { b, (Action<bool>)(ok => result = ok), decode, posted });
+                    Check("new decode posts to the UI", posted.RunNext());
+                    Check("new decode succeeds and changes the image", result == true && (string)Get("currentImage") == b);
+                }
+                finally { releaseOld.Set(); }
+
+                object newest = Get("bgImage");
+                Check("old decode posts after the new decode was applied", posted.RunNext());
+                Check("late old decode leaves the newest image in place",
+                    newest != null && object.ReferenceEquals(newest, Get("bgImage")) && (string)Get("currentImage") == b);
+            }
 
             string broken = Path.Combine(dir, "broken.jpg");
             File.WriteAllText(broken, "not an image");
             result = null;
             app.GetMethod("SetImageAsync", Any).Invoke(null, new object[] { broken, (Action<bool>)(ok => result = ok) });
             Check("broken image reports failure", WaitFor(() => result.HasValue) && result == false);
-            Check("broken image keeps the last one", (string)Get("currentImage") == a);
+            Check("broken image keeps the last one", (string)Get("currentImage") == b);
+            StartupImages(a, broken);
             Set("tray", null);
         }
+    }
+
+    sealed class QueuedContext : SynchronizationContext
+    {
+        readonly BlockingCollection<Action> callbacks = new BlockingCollection<Action>();
+
+        public override void Post(SendOrPostCallback callback, object state)
+        {
+            callbacks.Add(() => callback(state));
+        }
+
+        public bool RunNext()
+        {
+            Action callback;
+            if (!callbacks.TryTake(out callback, 5000)) return false;
+            callback();
+            return true;
+        }
+    }
+
+    static void StartupImages(string saved, string broken)
+    {
+        string settings = Directory.CreateDirectory(Path.Combine(dir, "settings")).FullName;
+        string executable = Directory.CreateDirectory(Path.Combine(dir, "executable")).FullName;
+        string settingsImage = Path.Combine(settings, "bg.jpg"), executableImage = Path.Combine(executable, "bg.jpg");
+        File.Copy(saved, settingsImage);
+        File.Copy(saved, executableImage);
+        Check("valid saved startup image takes priority",
+            (bool)Call("TrySetStartupImage", saved, settings, executable) && (string)Get("currentImage") == saved);
+        Check("broken saved startup image falls back to settings image",
+            (bool)Call("TrySetStartupImage", broken, settings, executable) && (string)Get("currentImage") == settingsImage);
+
+        File.Copy(broken, settingsImage, true);
+        Check("broken settings image falls back to executable image",
+            (bool)Call("TrySetStartupImage", broken, settings, executable) && (string)Get("currentImage") == executableImage);
+
+        File.Delete(executableImage);
+        Set("currentImage", null);
+        Check("no decodable startup image leaves startup without an image",
+            !(bool)Call("TrySetStartupImage", broken, settings, executable) && Get("currentImage") == null);
     }
 
     static void Processes()

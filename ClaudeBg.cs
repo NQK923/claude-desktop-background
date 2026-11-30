@@ -949,21 +949,36 @@ public static class ClaudeBg
         return true;
     }
 
+    // An existing file can still fail to decode. Try the next startup candidate without
+    // a modal dialog; TrySetImage logs each failed decode and the tray handles no-image startup.
+    static bool TrySetStartupImage(string savedImage, string settingsFolder, string executableFolder)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in new[] { savedImage, Path.Combine(settingsFolder, "bg.jpg"), Path.Combine(executableFolder, "bg.jpg") })
+            if (File.Exists(path) && seen.Add(path) && TrySetImage(path, false)) return true;
+        return false;
+    }
+
     // Decodes on a thread of its own and swaps the image in on the UI thread: a large photo or a HEIC
     // can take a second to decode, which would otherwise stall fades and drags. Used where nobody waits
     // on the result (slideshow, a new display); done, if given, gets whether it worked.
     static void SetImageAsync(string path, Action<bool> done)
+    {
+        QueueImageLoad(path, done, LoadImage, ui);
+    }
+
+    static void QueueImageLoad(string path, Action<bool> done, Func<string, Bitmap> decode, SynchronizationContext context)
     {
         int seq = ++loadSeq;
         var worker = new Thread(() =>
         {
             Bitmap img = null;
             Exception error = null;
-            try { img = LoadImage(path); }
+            try { img = decode(path); }
             catch (Exception ex) { error = ex; }
             try
             {
-                ui.Post(_ =>
+                context.Post(_ =>
                 {
                     if (seq != loadSeq) { if (img != null) img.Dispose(); return; } // a newer choice won
                     if (img != null) ShowImage(img, path); else LoadFailed(path, error, false);
@@ -1352,8 +1367,7 @@ public static class ClaudeBg
         {
             // The saved image, else a bg.jpg next to the settings or the program. With none at all, Claude
             // stays opaque until one is chosen from the tray menu.
-            var image = new[] { cfg.Image, Path.Combine(appDir, "bg.jpg"), Path.Combine(dir, "bg.jpg") }.FirstOrDefault(File.Exists);
-            if (image != null) TrySetImage(image, true);
+            TrySetStartupImage(cfg.Image, appDir, dir);
         }
         ApplyLook();
         ConfigureSlideshow();
